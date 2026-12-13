@@ -15,6 +15,12 @@
 
     <link rel="stylesheet" href="styles.css">
 
+    <!-- PWA Configuration Start -->
+    <link rel="manifest" href="/manifest.json">
+    <meta name="theme-color" content="#0f172a">
+    <link rel="apple-touch-icon" href="/icons/icon-192.png">
+    <!-- PWA Configuration End -->
+
     <!-- ============================================================
          NEW FEATURE STYLES (drag animation, cancel, file picker)
          Self-contained so styles.css does not need to change.
@@ -2456,6 +2462,9 @@
         restoreSavedUpload();
     </script>
     <script src="contact.js"></script>
+    
+    <!-- Register QShare Service Worker -->
+    <script src="/register-sw.js"></script>
 </body>
 
 </html>
