@@ -1061,7 +1061,7 @@
     <script>
         // for run locally
         // const API_BASE_URL = "/backend";
-        const API_BASE_URL = "https://practice-mentioned-flexibility-manuals.trycloudflare.com";
+        const API_BASE_URL = "https://mhz-geometry-jungle-cruise.trycloudflare.com";
 
         // ---------- Small helpers ----------
         const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({
@@ -1341,20 +1341,24 @@
         // =========================================================
         // ✨ UPLOAD WITH PROGRESS + CANCELLATION ✨
         // =========================================================
-        let activeUploadXhr = null;
+        const activeUploadRequests = new Set();
+        let cancelCurrentUpload = false;
 
-        function uploadWithProgress(url, formData) {
+        function uploadWithProgress(url, formData, onProgress) {
             return new Promise((resolve, reject) => {
                 const request = new XMLHttpRequest();
-                activeUploadXhr = request;
+                activeUploadRequests.add(request);
+                const finish = () => activeUploadRequests.delete(request);
                 request.open('POST', url);
                 request.upload.addEventListener('progress', (event) => {
-                    if (event.lengthComputable) {
+                    if (onProgress) {
+                        onProgress(event);
+                    } else if (event.lengthComputable) {
                         setUploadProgress(Math.round((event.loaded / event.total) * 100));
                     }
                 });
                 request.addEventListener('load', () => {
-                    if (activeUploadXhr === request) activeUploadXhr = null;
+                    finish();
                     if (request.status >= 200 && request.status < 300) {
                         try {
                             resolve({ json: () => Promise.resolve(JSON.parse(request.responseText)) });
@@ -1362,21 +1366,120 @@
                             reject(new Error('The server returned an invalid response.'));
                         }
                     } else {
-                        reject(new Error(request.responseText || 'Upload failed!'));
+                        let message = 'Upload failed!';
+                        try {
+                            const error = JSON.parse(request.responseText);
+                            message = error.detail || message;
+                        } catch { }
+                        reject(new Error(message));
                     }
                 });
                 request.addEventListener('error', () => {
-                    if (activeUploadXhr === request) activeUploadXhr = null;
+                    finish();
                     reject(new Error('Upload failed. Please check your connection.'));
                 });
                 request.addEventListener('abort', () => {
-                    if (activeUploadXhr === request) activeUploadXhr = null;
+                    finish();
                     const err = new Error('Upload cancelled.');
                     err.name = 'AbortError';
                     reject(err);
                 });
                 request.send(formData);
             });
+        }
+
+        const CHUNK_UPLOAD_THRESHOLD = 16 * 1024 * 1024;
+
+        async function uploadFilesInChunks(files) {
+            cancelCurrentUpload = false;
+            const initResponse = await fetch(`${API_BASE_URL}/upload/chunked`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    files: files.map(file => ({ name: file.name, size: file.size }))
+                })
+            });
+            const initData = await initResponse.json();
+            if (!initResponse.ok) throw new Error(initData.detail || 'Could not start the upload.');
+            const uploadId = initData.upload_id;
+            const chunkSize = initData.chunk_size;
+            const maxParallelChunks = Math.max(1, initData.max_parallel_chunks || 1);
+            const chunks = [];
+
+            files.forEach((file, fileIndex) => {
+                const count = Math.max(1, Math.ceil(file.size / chunkSize));
+                for (let partIndex = 0; partIndex < count; partIndex++) {
+                    const start = partIndex * chunkSize;
+                    chunks.push({
+                        file,
+                        fileIndex,
+                        partIndex,
+                        blob: file.slice(start, Math.min(start + chunkSize, file.size)),
+                        size: Math.min(chunkSize, file.size - start)
+                    });
+                }
+            });
+
+            const uploadedBytes = new Array(chunks.length).fill(0);
+            let completedBytes = 0;
+            let nextChunk = 0;
+            const totalBytes = files.reduce((total, file) => total + file.size, 0);
+
+            try {
+                const workers = Array.from(
+                    { length: Math.min(maxParallelChunks, chunks.length) },
+                    async () => {
+                        while (nextChunk < chunks.length) {
+                            if (cancelCurrentUpload) {
+                                const error = new Error('Upload cancelled.');
+                                error.name = 'AbortError';
+                                throw error;
+                            }
+                            const chunkIndex = nextChunk++;
+                            const item = chunks[chunkIndex];
+                            const formData = new FormData();
+                            formData.append('chunk', item.blob, item.file.name);
+                            await uploadWithProgress(
+                                `${API_BASE_URL}/upload/chunked/${uploadId}/${item.fileIndex}/${item.partIndex}`,
+                                formData,
+                                (event) => {
+                                    if (!event.lengthComputable) return;
+                                    const currentBytes = Math.min(
+                                        item.size,
+                                        Math.round((event.loaded / event.total) * item.size)
+                                    );
+                                    completedBytes += currentBytes - uploadedBytes[chunkIndex];
+                                    uploadedBytes[chunkIndex] = currentBytes;
+                                    setUploadProgress(totalBytes
+                                        ? Math.round((completedBytes / totalBytes) * 100)
+                                        : 100);
+                                }
+                            );
+                        }
+                    }
+                );
+                await Promise.all(workers);
+                if (cancelCurrentUpload) {
+                    const error = new Error('Upload cancelled.');
+                    error.name = 'AbortError';
+                    throw error;
+                }
+                const completeResponse = await fetch(
+                    `${API_BASE_URL}/upload/chunked/${uploadId}/complete`,
+                    { method: 'POST' }
+                );
+                const result = await completeResponse.json();
+                if (!completeResponse.ok) throw new Error(result.detail || 'Could not finish the upload.');
+                return result;
+            } catch (error) {
+                activeUploadRequests.forEach(request => request.abort());
+                try {
+                    await fetch(`${API_BASE_URL}/upload/chunked/${uploadId}`, { method: 'DELETE' });
+                } catch (cleanupError) {
+                    console.warn('Could not discard incomplete upload session.', cleanupError);
+                }
+                throw error;
+            }
         }
 
         function handleUploadError(error) {
@@ -1392,8 +1495,9 @@
             e.stopPropagation();
             cancelUploadBtn.disabled = true;
             cancelUploadBtn.textContent = 'Cancelling...';
-            if (activeUploadXhr) {
-                activeUploadXhr.abort();   // rejects with AbortError -> handled by handleUploadError
+            cancelCurrentUpload = true;
+            if (activeUploadRequests.size) {
+                activeUploadRequests.forEach(request => request.abort());
             } else {
                 hideLoader();              // nothing in flight (e.g. test flight)
             }
@@ -2345,6 +2449,29 @@
             }
 
             handleAsyncOperation(async () => {
+                const selectedFiles = Array.from(fileInput.files);
+                if (selectedFiles.some(file => file.size > CHUNK_UPLOAD_THRESHOLD)) {
+                    showMessage(uploadResult, 'Uploading large file in parallel chunks...');
+                    try {
+                        const data = await uploadFilesInChunks(selectedFiles);
+                        hideLoader();
+                        const viewUrl = `${API_BASE_URL}/view/${data.code}`;
+                        const fileList = selectedFiles.length > 1
+                            ? `<ul style="margin: 8px 0; padding-left: 20px; max-height: 120px; overflow-y: auto;">` +
+                            data.files.map(name => `<li>${escapeHtml(name)}</li>`).join('') + `</ul>`
+                            : '';
+                        const message = selectedFiles.length > 1
+                            ? `✅ Uploaded <strong>${selectedFiles.length}</strong> files successfully!`
+                            : `✅ File '<strong>${escapeHtml(selectedFiles[0].name)}</strong>' uploaded successfully!`;
+                        renderUploadSuccess(data.code, message, fileList, viewUrl);
+                        uploadForm.reset();
+                        clearStaged();
+                    } catch (error) {
+                        handleUploadError(error);
+                    }
+                    return;
+                }
+
                 // ✅ Multiple files
                 if (fileInput.files.length > 1) {
                     showMessage(uploadResult, 'Uploading multiple files...');
@@ -2462,7 +2589,7 @@
         restoreSavedUpload();
     </script>
     <script src="contact.js"></script>
-    
+
     <!-- Register QShare Service Worker -->
     <script src="/register-sw.js"></script>
 </body>
