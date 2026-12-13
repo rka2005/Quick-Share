@@ -111,6 +111,7 @@ flowchart TD
 1. **Upload & Ingestion Pipeline**:
    - The user selects one or more files or pastes text.
    - The client tracks real-time progress via `XMLHttpRequest.upload` and updates the interactive flight deck HUD.
+   - Files larger than 16 MiB are split into 8 MiB chunks and uploaded with up to four concurrent requests. The backend assembles the chunks from disk, avoiding whole-file memory buffering and reducing the impact of tunnel request limits.
    - The backend generates a cryptographically random, uppercase 6-character identifier.
    - Files are stored as either `uploads/{CODE}.{ext}` (single uploads) or inside an isolated batch folder `uploads/{CODE}/{filename}` (multiple uploads).
    - Once successfully saved, the code is returned, displayed with a 1-click **Copy** button, and cached in `sessionStorage` for persistence across refreshes.
@@ -246,6 +247,10 @@ npx vercel dev
 | `GET` | `/health` | Health check endpoint (`{"status":"alive"}`) |
 | `POST` | `/upload` | Upload text snippet or single file |
 | `POST` | `/upload_multiple` | Upload multiple files in a batch folder |
+| `POST` | `/upload/chunked` | Create a chunked upload session with file names and sizes |
+| `POST` | `/upload/chunked/{upload_id}/{file_index}/{part_index}` | Upload one chunk (up to 8 MiB) |
+| `POST` | `/upload/chunked/{upload_id}/complete` | Assemble uploaded chunks and create the share code |
+| `DELETE` | `/upload/chunked/{upload_id}` | Cancel and discard an incomplete chunked upload |
 | `PUT` | `/update/{code}` | Update text snippet for an existing code |
 | `GET` | `/find_file/{code}` | Retrieve file metadata, text content, or file list |
 | `GET` | `/get/{file_id}` | Serve shared file (`?download=true` for download, default `inline` for preview) |
